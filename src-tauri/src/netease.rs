@@ -32,6 +32,9 @@ pub struct RemoteSong {
     /// 秒
     pub duration: f64,
     pub cover: Option<String>,
+    /// 需要 VIP 才能完整播放。
+    #[serde(default)]
+    pub vip: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -41,9 +44,78 @@ pub struct RemotePlaylist {
     pub track_count: u64,
     pub creator: String,
     pub cover: Option<String>,
+    /// 是否為目前帳號收藏（訂閱）的歌單。
+    #[serde(default)]
+    pub subscribed: bool,
+    /// 建立者 UID，用於區分自建與收藏。
+    #[serde(default)]
+    pub creator_id: u64,
     /// 「我喜歡的音樂」等特殊歌單不可刪除／改名。
     #[serde(default)]
     pub special: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteArtist {
+    pub id: u64,
+    pub name: String,
+    pub avatar: Option<String>,
+    pub album_size: u64,
+    pub music_size: u64,
+    pub brief: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteAlbum {
+    pub id: u64,
+    pub name: String,
+    pub artist: String,
+    pub cover: Option<String>,
+    pub track_count: u64,
+    pub publish_time: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtistDetail {
+    pub artist: RemoteArtist,
+    pub songs: Vec<RemoteSong>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlbumDetail {
+    pub album: RemoteAlbum,
+    pub songs: Vec<RemoteSong>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommentItem {
+    pub id: u64,
+    pub nickname: String,
+    pub avatar: Option<String>,
+    pub content: String,
+    pub time: i64,
+    pub liked: u64,
+    pub user_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CommentsPayload {
+    pub total: u64,
+    pub hot: Vec<CommentItem>,
+    pub latest: Vec<CommentItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RankedSong {
+    pub song: RemoteSong,
+    pub play_count: u64,
+    pub score: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ListenRank {
+    pub all: Vec<RankedSong>,
+    pub week: Vec<RankedSong>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +131,13 @@ pub struct AccountInfo {
     pub avatar: Option<String>,
 }
 
+/// 離線音源快取統計。
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CacheStats {
+    pub files: u64,
+    pub bytes: u64,
+}
+
 /// 網易雲個人檔案（用於側欄頭像與個人資料面板）。
 #[derive(Debug, Clone, Serialize)]
 pub struct UserProfile {
@@ -72,6 +151,12 @@ pub struct UserProfile {
     pub follows: u64,
     pub followers: u64,
     pub vip_type: i64,
+    /// 動態數
+    pub events: u64,
+    /// 累計聽歌數
+    pub listen_songs: u64,
+    /// 註冊時間（毫秒）
+    pub create_time: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +176,7 @@ pub struct LyricPayload {
 struct SongUrl {
     url: String,
     trial: bool,
+    br: u64,
 }
 
 fn aes_cbc_base64(data: &[u8], key: &[u8]) -> String {
@@ -316,6 +402,32 @@ impl NeteaseApi {
         Ok(response.json::<Value>().await?)
     }
 
+    async fn plain_get(&self, path: &str, params: Vec<(&str, String)>) -> Result<Value> {
+        let query = params
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let url = if query.is_empty() {
+            format!("{DOMAIN}{path}")
+        } else {
+            format!("{DOMAIN}{path}?{query}")
+        };
+        let mut request = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .header("User-Agent", UA)
+            .header("Referer", DOMAIN);
+        let cookie = self.cookie_header();
+        if !cookie.is_empty() {
+            request = request.header("Cookie", cookie);
+        }
+        let response = request.send().await?;
+        self.absorb_cookies(response.headers());
+        Ok(response.json::<Value>().await?)
+    }
+
     async fn weapi_post(&self, path: &str, payload: Value) -> Result<Value> {
         let mut payload = payload;
         if let Some(object) = payload.as_object_mut() {
@@ -379,6 +491,208 @@ impl NeteaseApi {
             .and_then(|lists| lists.as_array())
             .map(|lists| lists.iter().filter_map(remote_playlist).collect())
             .unwrap_or_default())
+    }
+
+    pub async fn search_artists(
+        &self,
+        keyword: &str,
+        limit: u32,
+    ) -> Result<Vec<RemoteArtist>> {
+        let value = self
+            .plain_post(
+                "/api/search/get",
+                vec![
+                    ("s".into(), keyword.to_string()),
+                    ("type".into(), "100".into()),
+                    ("limit".into(), limit.to_string()),
+                    ("offset".into(), "0".into()),
+                ],
+            )
+            .await?;
+        Ok(value
+            .pointer("/result/artists")
+            .and_then(|items| items.as_array())
+            .map(|items| items.iter().filter_map(remote_artist).collect())
+            .unwrap_or_default())
+    }
+
+    pub async fn search_albums(
+        &self,
+        keyword: &str,
+        limit: u32,
+    ) -> Result<Vec<RemoteAlbum>> {
+        let value = self
+            .plain_post(
+                "/api/search/get",
+                vec![
+                    ("s".into(), keyword.to_string()),
+                    ("type".into(), "10".into()),
+                    ("limit".into(), limit.to_string()),
+                    ("offset".into(), "0".into()),
+                ],
+            )
+            .await?;
+        Ok(value
+            .pointer("/result/albums")
+            .and_then(|items| items.as_array())
+            .map(|items| items.iter().filter_map(remote_album).collect())
+            .unwrap_or_default())
+    }
+
+    /// 歌手詳情與熱門歌曲。
+    pub async fn artist_detail(&self, id: u64) -> Result<ArtistDetail> {
+        let value = self
+            .weapi_post(&format!("/api/v1/artist/{id}"), json!({}))
+            .await?;
+        let artist = value
+            .get("artist")
+            .and_then(remote_artist)
+            .ok_or_else(|| anyhow!("找不到歌手資料"))?;
+        let songs = value
+            .get("hotSongs")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(remote_song).collect())
+            .unwrap_or_default();
+        Ok(ArtistDetail { artist, songs })
+    }
+
+    /// 專輯詳情與曲目。
+    pub async fn album_detail(&self, id: u64) -> Result<AlbumDetail> {
+        let value = self
+            .weapi_post(&format!("/api/v1/album/{id}"), json!({}))
+            .await?;
+        let album = value
+            .get("album")
+            .and_then(remote_album)
+            .ok_or_else(|| anyhow!("找不到專輯資料"))?;
+        let songs = value
+            .get("songs")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(remote_song).collect())
+            .unwrap_or_default();
+        Ok(AlbumDetail { album, songs })
+    }
+
+    /// 個性化推薦歌單。
+    pub async fn personalized_playlists(&self, limit: u32) -> Result<Vec<RemotePlaylist>> {
+        let value = self
+            .plain_post(
+                "/api/personalized/playlist",
+                vec![
+                    ("limit".into(), limit.to_string()),
+                    ("total".into(), "true".into()),
+                    ("n".into(), "1000".into()),
+                ],
+            )
+            .await?;
+        let lists = value.get("result").and_then(|value| value.as_array());
+        Ok(lists
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(remote_playlist)
+                    .filter(|playlist| !playlist.special)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// 目前帳號收藏（訂閱）的歌單。
+    pub async fn subscribed_playlists(&self) -> Result<Vec<RemotePlaylist>> {
+        let Some(account) = self.user_account().await? else {
+            return Ok(Vec::new());
+        };
+        let value = self
+            .weapi_post(
+                "/api/user/playlist",
+                json!({
+                    "uid": account.uid,
+                    "limit": 1000,
+                    "offset": 0,
+                    "includeVideo": true,
+                }),
+            )
+            .await?;
+        let lists = value
+            .get("playlist")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(lists
+            .iter()
+            .filter(|item| {
+                item.get("subscribed")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+            })
+            .filter_map(remote_playlist)
+            .collect())
+    }
+
+    /// 個性化新歌推薦。
+    pub async fn new_songs(&self, limit: u32) -> Result<Vec<RemoteSong>> {
+        // 此介面只接受 weapi 加密（明文 /api 會回 404）。
+        let value = self
+            .weapi_post(
+                "/api/personalized/newsong",
+                json!({ "type": "recommend", "limit": limit }),
+            )
+            .await?;
+        Ok(value
+            .get("result")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.get("song").unwrap_or(item))
+                    .filter_map(remote_song)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// 歌曲評論（熱門 + 最新）。
+    pub async fn song_comments(
+        &self,
+        id: u64,
+        limit: u32,
+        offset: u32,
+    ) -> Result<CommentsPayload> {
+        self.resource_comments(format!("R_SO_4_{id}"), limit, offset)
+            .await
+    }
+
+    /// 通用資源評論（thread 例如 R_SO_4_、R_AL_3_、A_PL_0_）。
+    pub async fn resource_comments(
+        &self,
+        thread: String,
+        limit: u32,
+        offset: u32,
+    ) -> Result<CommentsPayload> {
+        let value = self
+            .plain_get(
+                &format!("/api/v1/resource/comments/{thread}"),
+                vec![("limit", limit.to_string()), ("offset", offset.to_string())],
+            )
+            .await?;
+        let hot = value
+            .get("hotComments")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(comment_item).collect())
+            .unwrap_or_default();
+        let latest = value
+            .get("comments")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(comment_item).collect())
+            .unwrap_or_default();
+        Ok(CommentsPayload {
+            total: value
+                .get("total")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            hot,
+            latest,
+        })
     }
 
     pub async fn playlist_detail(&self, id: u64) -> Result<PlaylistDetail> {
@@ -525,17 +839,19 @@ impl NeteaseApi {
         }))
     }
 
-    /// 取得目前登入帳號的完整個人檔案（等級、追蹤數、歌單數等）。
-    pub async fn user_profile(&self) -> Result<Option<UserProfile>> {
-        let Some(account) = self.user_account().await? else {
-            return Ok(None);
+    /// 取得指定使用者的個人檔案；None 表示目前登入帳號。
+    pub async fn user_profile_of(&self, uid: Option<u64>) -> Result<Option<UserProfile>> {
+        let account = self.user_account().await?;
+        let target = match uid {
+            Some(value) => value,
+            None => match account.as_ref() {
+                Some(account) => account.uid,
+                None => return Ok(None),
+            },
         };
 
         if let Ok(value) = self
-            .weapi_post(
-                &format!("/api/v1/user/detail/{}", account.uid),
-                json!({}),
-            )
+            .weapi_post(&format!("/api/v1/user/detail/{target}"), json!({}))
             .await
         {
             if let Some(profile) = value.get("profile").filter(|value| !value.is_null()) {
@@ -543,18 +859,17 @@ impl NeteaseApi {
                     uid: profile
                         .get("userId")
                         .and_then(|value| value.as_u64())
-                        .unwrap_or(account.uid),
+                        .unwrap_or(target),
                     nickname: profile
                         .get("nickname")
                         .and_then(|value| value.as_str())
-                        .unwrap_or(account.nickname.as_str())
+                        .unwrap_or("")
                         .to_string(),
                     avatar: profile
                         .get("avatarUrl")
                         .and_then(|value| value.as_str())
                         .filter(|value| !value.is_empty())
-                        .map(|value| value.to_string())
-                        .or_else(|| account.avatar.clone()),
+                        .map(|value| value.to_string()),
                     background: profile
                         .get("backgroundUrl")
                         .and_then(|value| value.as_str())
@@ -582,23 +897,44 @@ impl NeteaseApi {
                         .get("vipType")
                         .and_then(|value| value.as_i64())
                         .unwrap_or(0),
+                    events: profile
+                        .get("eventCount")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    listen_songs: value
+                        .get("listenSongs")
+                        .or_else(|| profile.get("listenSongs"))
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    create_time: profile
+                        .get("createTime")
+                        .and_then(|value| value.as_i64())
+                        .unwrap_or(0),
                 }));
             }
         }
 
-        // 詳細介面失敗時退回登入態的基本資料。
-        Ok(Some(UserProfile {
-            uid: account.uid,
-            nickname: account.nickname,
-            avatar: account.avatar,
-            background: None,
-            signature: None,
-            level: 0,
-            playlist_count: 0,
-            follows: 0,
-            followers: 0,
-            vip_type: 0,
-        }))
+        // 詳細介面失敗時：自己退回登入態基本資料，他人則視為無資料。
+        if let Some(account) = account {
+            if account.uid == target {
+                return Ok(Some(UserProfile {
+                    uid: account.uid,
+                    nickname: account.nickname,
+                    avatar: account.avatar,
+                    background: None,
+                    signature: None,
+                    level: 0,
+                    playlist_count: 0,
+                    follows: 0,
+                    followers: 0,
+                    vip_type: 0,
+                    events: 0,
+                    listen_songs: 0,
+                    create_time: 0,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// 取得歌曲歌詞（原文 + 翻譯）。
@@ -665,10 +1001,15 @@ impl NeteaseApi {
             .user_account()
             .await?
             .ok_or_else(|| anyhow!("請先登入網易雲音樂"))?;
+        self.playlists_of(account.uid).await
+    }
+
+    /// 指定使用者的公開歌單。
+    pub async fn playlists_of(&self, uid: u64) -> Result<Vec<RemotePlaylist>> {
         let value = self
             .weapi_post(
                 "/api/user/playlist",
-                json!({ "uid": account.uid, "limit": 1000, "offset": 0, "includeVideo": true }),
+                json!({ "uid": uid, "limit": 1000, "offset": 0, "includeVideo": true }),
             )
             .await?;
         Ok(value
@@ -676,6 +1017,27 @@ impl NeteaseApi {
             .and_then(|value| value.as_array())
             .map(|items| items.iter().filter_map(remote_playlist).collect())
             .unwrap_or_default())
+    }
+
+    /// 聽歌排行：全部時間與最近一週。
+    pub async fn listen_rank(&self, uid: u64) -> Result<ListenRank> {
+        let value = self
+            .weapi_post(
+                "/api/v1/play/record",
+                json!({ "uid": uid, "type": 0 }),
+            )
+            .await?;
+        let map = |key: &str| -> Vec<RankedSong> {
+            value
+                .get(key)
+                .and_then(|value| value.as_array())
+                .map(|items| items.iter().filter_map(ranked_song).collect())
+                .unwrap_or_default()
+        };
+        Ok(ListenRank {
+            all: map("allData"),
+            week: map("weekData"),
+        })
     }
 
     pub async fn create_playlist(&self, name: &str) -> Result<u64> {
@@ -755,20 +1117,41 @@ impl NeteaseApi {
     }
 
     async fn song_url(&self, id: u64) -> Result<Option<SongUrl>> {
-        // 單次請求由伺服器回傳目前帳號可用的最佳音質（exhigh 320k）。
-        if let Ok(value) = self
-            .weapi_post(
-                "/api/song/enhance/player/url/v1",
-                json!({
-                    "ids": format!("[{id}]"),
-                    "level": "exhigh",
-                    "encodeType": "flac",
-                }),
-            )
-            .await
-        {
-            if let Some(found) = extract_song_url(&value) {
-                return Ok(Some(found));
+        // 依帳號權限取最高音質：無損優先，其次 exhigh（320k）。
+        let mut best: Option<SongUrl> = None;
+        let better = |candidate: SongUrl, best: &mut Option<SongUrl>| -> bool {
+            // 完整且 >=320k 直接採用；試聽片段永遠排在完整版本之後。
+            if !candidate.trial && candidate.br >= 320_000 {
+                *best = Some(candidate);
+                return true;
+            }
+            let score = |item: &SongUrl| (if item.trial { 0u8 } else { 1u8 }, item.br);
+            let improves = best
+                .as_ref()
+                .map(|current| score(&candidate) > score(current))
+                .unwrap_or(true);
+            if improves {
+                *best = Some(candidate);
+            }
+            false
+        };
+        for level in ["lossless", "exhigh"] {
+            if let Ok(value) = self
+                .weapi_post(
+                    "/api/song/enhance/player/url/v1",
+                    json!({
+                        "ids": format!("[{id}]"),
+                        "level": level,
+                        "encodeType": "flac",
+                    }),
+                )
+                .await
+            {
+                if let Some(found) = extract_song_url(&value) {
+                    if better(found, &mut best) {
+                        return Ok(best);
+                    }
+                }
             }
         }
         for br in ["320000", "128000"] {
@@ -780,11 +1163,13 @@ impl NeteaseApi {
                 .await
             {
                 if let Some(found) = extract_song_url(&value) {
-                    return Ok(Some(found));
+                    if better(found, &mut best) {
+                        return Ok(best);
+                    }
                 }
             }
         }
-        Ok(None)
+        Ok(best)
     }
 
     fn download_lock(&self, id: u64) -> Arc<tokio::sync::Mutex<()>> {
@@ -802,7 +1187,12 @@ impl NeteaseApi {
 
     fn cached_file(&self, id: u64) -> Option<(PathBuf, bool)> {
         let content = std::fs::read_to_string(self.marker_path(id)).ok()?;
-        let trial = content.trim() == "trial";
+        let content = content.trim();
+        // v2 之後改為優先無損 / 320k；舊的低音質快取直接忽略並重新下載。
+        if !content.starts_with("v2:") {
+            return None;
+        }
+        let trial = content == "v2:trial";
         ["mp3", "flac", "m4a", "ogg", "wav"]
             .iter()
             .map(|ext| self.cache_dir.join(format!("{id}.{ext}")))
@@ -812,7 +1202,7 @@ impl NeteaseApi {
 
     fn mark_cached(&self, id: u64, trial: bool) {
         std::fs::create_dir_all(&self.cache_dir).ok();
-        let content = if trial { "trial" } else { "full" };
+        let content = if trial { "v2:trial" } else { "v2:full" };
         std::fs::write(self.marker_path(id), content).ok();
     }
 
@@ -852,6 +1242,37 @@ impl NeteaseApi {
         }
         self.mark_cached(id, track.trial);
         Ok(path)
+    }
+
+    /// 離線快取使用量（檔案數與位元組）。
+    pub fn cache_stats(&self) -> CacheStats {
+        let mut stats = CacheStats::default();
+        let Ok(entries) = std::fs::read_dir(&self.cache_dir) else {
+            return stats;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_file() {
+                stats.files += 1;
+                stats.bytes += metadata.len();
+            }
+        }
+        stats
+    }
+
+    /// 清除離線快取，回傳刪除的檔案數。
+    pub fn clear_cache(&self) -> Result<u64> {
+        let entries = std::fs::read_dir(&self.cache_dir)?;
+        let mut removed = 0u64;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     async fn download(&self, url: &str, dest: &Path) -> Result<()> {
@@ -926,6 +1347,10 @@ fn extract_song_url(value: &Value) -> Option<SongUrl> {
     Some(SongUrl {
         url: url.to_string(),
         trial,
+        br: entry
+            .get("br")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
     })
 }
 
@@ -983,6 +1408,12 @@ fn remote_song(value: &Value) -> Option<RemoteSong> {
         .map(|ms| ms as f64 / 1000.0)
         .unwrap_or(0.0);
 
+    let fee = value
+        .get("fee")
+        .or_else(|| value.pointer("/privilege/fee"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+
     Some(RemoteSong {
         id,
         name,
@@ -994,6 +1425,7 @@ fn remote_song(value: &Value) -> Option<RemoteSong> {
         album,
         duration,
         cover,
+        vip: fee == 1,
     })
 }
 
@@ -1029,6 +1461,7 @@ fn remote_playlist(value: &Value) -> Option<RemotePlaylist> {
         .to_string();
     let cover = value
         .get("coverImgUrl")
+        .or_else(|| value.get("picUrl"))
         .and_then(|value| value.as_str())
         .map(|value| value.to_string());
     let special = value
@@ -1036,13 +1469,144 @@ fn remote_playlist(value: &Value) -> Option<RemotePlaylist> {
         .and_then(|value| value.as_u64())
         .unwrap_or(0)
         != 0;
+    let creator_id = value
+        .get("creator")
+        .and_then(|creator| creator.get("userId"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let subscribed = value
+        .get("subscribed")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
     Some(RemotePlaylist {
         id,
         name,
         track_count,
         creator,
         cover,
+        subscribed,
+        creator_id,
         special,
+    })
+}
+
+fn remote_artist(value: &Value) -> Option<RemoteArtist> {
+    let id = value.get("id")?.as_u64()?;
+    Some(RemoteArtist {
+        id,
+        name: value
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("未知歌手")
+            .to_string(),
+        avatar: value
+            .get("picUrl")
+            .or_else(|| value.get("img1v1Url"))
+            .or_else(|| value.get("avatar"))
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string()),
+        album_size: value
+            .get("albumSize")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        music_size: value
+            .get("musicSize")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        brief: value
+            .get("briefDesc")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string()),
+    })
+}
+
+fn remote_album(value: &Value) -> Option<RemoteAlbum> {
+    let id = value.get("id")?.as_u64()?;
+    let artist = value
+        .get("artist")
+        .map(|artist| {
+            artist
+                .get("name")
+                .and_then(|value| value.as_str())
+                .or_else(|| artist.as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .unwrap_or_default();
+    Some(RemoteAlbum {
+        id,
+        name: value
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("未知專輯")
+            .to_string(),
+        artist,
+        cover: value
+            .get("picUrl")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string()),
+        track_count: value
+            .get("trackCount")
+            .or_else(|| value.get("size"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        publish_time: value.get("publishTime").and_then(|value| value.as_i64()),
+    })
+}
+
+fn comment_item(value: &Value) -> Option<CommentItem> {
+    let id = value
+        .get("commentId")
+        .or_else(|| value.get("commentIdStr"))
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })?;
+    Some(CommentItem {
+        id,
+        nickname: value
+            .pointer("/user/nickname")
+            .and_then(|value| value.as_str())
+            .unwrap_or("匿名用戶")
+            .to_string(),
+        avatar: value
+            .pointer("/user/avatarUrl")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string()),
+        content: value
+            .get("content")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string(),
+        time: value.get("time").and_then(|value| value.as_i64()).unwrap_or(0),
+        liked: value
+            .get("likedCount")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        user_id: value
+            .pointer("/user/userId")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+    })
+}
+
+fn ranked_song(value: &Value) -> Option<RankedSong> {
+    let song = value.get("song").and_then(remote_song)?;
+    Some(RankedSong {
+        song,
+        play_count: value
+            .get("playCount")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        score: value
+            .get("score")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
     })
 }
 
@@ -1099,4 +1663,36 @@ fn parse_timestamp(tag: &str) -> Option<f64> {
         return None;
     }
     Some(minutes * 60.0 + seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_lyric;
+
+    #[test]
+    fn parses_sorted_lines() {
+        let raw = "[00:05.50]第二句\n[00:01.00]第一句\n";
+        let lines = parse_lyric(raw);
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].time - 1.0).abs() < 0.001);
+        assert_eq!(lines[0].text, "第一句");
+        assert!((lines[1].time - 5.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn expands_multiple_timestamps() {
+        let raw = "[00:01.00][00:03.00]同一句\n";
+        let lines = parse_lyric(raw);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "同一句");
+        assert_eq!(lines[1].text, "同一句");
+    }
+
+    #[test]
+    fn ignores_metadata_and_empty_lines() {
+        let raw = "[ar:歌手]\n[00:01.00]\n\n[00:02.00]歌詞\n";
+        let lines = parse_lyric(raw);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "歌詞");
+    }
 }

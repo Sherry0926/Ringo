@@ -1,9 +1,21 @@
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Cloud, FolderSearch, Loader2, Music2, Play, X } from "lucide-react";
+import {
+  Cloud,
+  FolderSearch,
+  Loader2,
+  MessageSquare,
+  Music2,
+  Play,
+  UserRound,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import AlbumGrid from "./components/AlbumGrid";
+import AudioSettingsDialog from "./components/AudioSettingsDialog";
+import CommentsDialog, { type CommentTarget } from "./components/CommentsDialog";
+import SettingsView from "./components/SettingsView";
 import {
   ConfirmDialog,
   LoginDialog,
@@ -12,6 +24,7 @@ import {
   ProfileDialog,
 } from "./components/Dialogs";
 import LyricsPanel from "./components/LyricsPanel";
+import NowPlayingView from "./components/NowPlayingView";
 import PlayerBar from "./components/PlayerBar";
 import PlaylistGrid from "./components/PlaylistGrid";
 import QueuePanel from "./components/QueuePanel";
@@ -19,13 +32,26 @@ import Sidebar from "./components/Sidebar";
 import SongTable from "./components/SongTable";
 import Titlebar from "./components/Titlebar";
 import { api } from "./lib/api";
+import { coverSrc } from "./lib/format";
+import {
+  currentPlayerState,
+  refreshPlayerState,
+  usePlayerTransport,
+} from "./lib/playerStore";
 import { loadJSON, saveJSON } from "./lib/storage";
 import { syncPlaylists, withRetry } from "./lib/sync";
+import { useUiSettings } from "./lib/uiSettings";
 import {
   remoteToTrack,
   type AccountInfo,
-  type PlayerState,
+  type AlbumDetail,
+  type ArtistDetail,
+  type AudioSettings,
+  type MediaControlPayload,
+  type PlayMode,
   type QqLoginResult,
+  type RemoteAlbum,
+  type RemoteArtist,
   type RemotePlaylist,
   type RepeatMode,
   type Track,
@@ -33,12 +59,12 @@ import {
   type ViewKind,
 } from "./types";
 
-const EMPTY_PLAYER: PlayerState = {
-  position: 0,
-  duration: 0,
-  paused: true,
-  empty: true,
-  volume: 0.8,
+const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
+  speed: 1,
+  eq_enabled: false,
+  eq_gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  normalization: false,
+  seamless: true,
 };
 
 type NameDialogState =
@@ -46,7 +72,24 @@ type NameDialogState =
   | { mode: "rename"; id: string; initial: string }
   | null;
 
+interface PlayStat {
+  track: Track;
+  count: number;
+  last: number;
+}
+
+function formatPlayedAt(timestamp?: number): string {
+  if (!timestamp) return "—";
+  return new Date(timestamp).toLocaleString("zh-TW", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export default function App() {
+  const ui = useUiSettings();
   // 導覽
   const [view, setView] = useState<ViewKind>("explore");
   const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null);
@@ -63,6 +106,14 @@ export default function App() {
   const [favorites, setFavorites] = useState<Track[]>(() =>
     loadJSON<Track[]>("nd.favorites", [])
   );
+  const [history, setHistory] = useState<Track[]>(() =>
+    loadJSON<Track[]>("nd.history", [])
+  );
+  const [stats, setStats] = useState<Record<string, PlayStat>>(() =>
+    loadJSON<Record<string, PlayStat>>("nd.stats", {})
+  );
+  const [historyTab, setHistoryTab] = useState<"recent" | "top">("recent");
+  const [subscribed, setSubscribed] = useState<RemotePlaylist[]>([]);
   const [playlists, setPlaylists] = useState<UserPlaylist[]>(() =>
     loadJSON<UserPlaylist[]>("nd.playlists", [])
   );
@@ -74,22 +125,57 @@ export default function App() {
   // 搜尋
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<Track[]>([]);
+  const [searchArtists, setSearchArtists] = useState<RemoteArtist[]>([]);
+  const [searchAlbums, setSearchAlbums] = useState<RemoteAlbum[]>([]);
+  const [searchPlaylists, setSearchPlaylists] = useState<RemotePlaylist[]>([]);
+  const [searchTab, setSearchTab] = useState<
+    "songs" | "artists" | "albums" | "playlists"
+  >("songs");
   const [searching, setSearching] = useState(false);
   const [loadingRemote, setLoadingRemote] = useState(false);
+
+  // 內容生態
+  const [personalized, setPersonalized] = useState<RemotePlaylist[]>([]);
+  const [newSongs, setNewSongs] = useState<Track[]>([]);
+  const [artistDetail, setArtistDetail] = useState<ArtistDetail | null>(null);
+  const [albumDetail, setAlbumDetail] = useState<AlbumDetail | null>(null);
+  const [rankCategory, setRankCategory] = useState("全部");
+  const [commentsTarget, setCommentsTarget] = useState<CommentTarget | null>(
+    null
+  );
 
   // 播放
   const [queue, setQueue] = useState<Track[]>([]);
   const [queueIndex, setQueueIndex] = useState(0);
   const [current, setCurrent] = useState<Track | null>(null);
-  const [player, setPlayer] = useState<PlayerState>(EMPTY_PLAYER);
+  const { paused, empty } = usePlayerTransport();
   const [loadingKey, setLoadingKey] = useState<string | null>(null);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeat, setRepeat] = useState<RepeatMode>("off");
-  const [volume, setVolume] = useState(0.8);
-  const [muted, setMuted] = useState(false);
+  const [playMode, setPlayMode] = useState<PlayMode>(() =>
+    loadJSON<PlayMode>("nd.playmode", "order")
+  );
+  const [audioSettings, setAudioSettings] = useState<AudioSettings>(
+    DEFAULT_AUDIO_SETTINGS
+  );
+  const [audioOpen, setAudioOpen] = useState(false);
+  const [volume, setVolume] = useState(() =>
+    loadJSON<number>("nd.volume", 0.8)
+  );
+  const [muted, setMuted] = useState(() =>
+    loadJSON<boolean>("nd.muted", false)
+  );
   const [queueOpen, setQueueOpen] = useState(false);
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [otherProfileUid, setOtherProfileUid] = useState<number | null>(null);
+
+  // 四種播放模式：順序 / 列表循環 / 單曲循環 / 隨機
+  const shuffle = playMode === "shuffle";
+  const repeat: RepeatMode =
+    playMode === "single"
+      ? "one"
+      : playMode === "loop" || playMode === "shuffle"
+        ? "all"
+        : "off";
 
   // UI
   const [scanning, setScanning] = useState(false);
@@ -112,6 +198,23 @@ export default function App() {
   const skipSyncRef = useRef(0);
   const syncTimerRef = useRef<number | undefined>(undefined);
   const runSyncRef = useRef<() => void>(() => {});
+  const eqTimerRef = useRef<number | undefined>(undefined);
+  const retryRef = useRef(0);
+  const currentRef = useRef<Track | null>(null);
+  const playTrackRef = useRef<(track: Track) => Promise<void>>(async () => {});
+  const mediaHandlersRef = useRef<{
+    toggle: () => void;
+    next: () => void;
+    prev: () => void;
+    stop: () => void;
+    seek: (time: number) => void;
+  }>({
+    toggle: () => {},
+    next: () => {},
+    prev: () => {},
+    stop: () => {},
+    seek: () => {},
+  });
 
   const toast = (message: string) => {
     setToastMsg(message);
@@ -217,29 +320,123 @@ export default function App() {
       })
       .catch(() => {});
     void api.toplist().then(setToplists).catch(() => {});
-    void api.setVolume(0.8).catch(() => {});
+    void api.personalizedPlaylists(12).then(setPersonalized).catch(() => {});
+    void api
+      .newSongs(12)
+      .then((songs) => setNewSongs(songs.map(remoteToTrack)))
+      .catch(() => {});
+    void api.setVolume(muted ? 0 : volume).catch(() => {});
   }, []);
 
-  // 播放器狀態輪詢
+  // 記住播放模式；登入後載入收藏歌單
   useEffect(() => {
-    let alive = true;
-    const tick = () => {
-      void api
-        .getPlayerState()
-        .then((state) => {
-          if (alive) setPlayer(state);
-        })
-        .catch(() => {});
+    saveJSON("nd.playmode", playMode);
+  }, [playMode]);
+
+  useEffect(() => {
+    if (!account) {
+      setSubscribed([]);
+      return;
+    }
+    void api
+      .subscribedPlaylists()
+      .then(setSubscribed)
+      .catch(() => {});
+  }, [account?.uid]);
+
+  // 載入並套用播放設定（倍速 / 均衡器 / 音量平衡 / 無縫切換）
+  useEffect(() => {
+    const saved = loadJSON<AudioSettings>("nd.audio", DEFAULT_AUDIO_SETTINGS);
+    const gains =
+      Array.isArray(saved.eq_gains) && saved.eq_gains.length === 10
+        ? saved.eq_gains
+        : DEFAULT_AUDIO_SETTINGS.eq_gains;
+    const initial: AudioSettings = {
+      ...DEFAULT_AUDIO_SETTINGS,
+      ...saved,
+      eq_gains: gains,
     };
-    tick();
-    const timer = window.setInterval(tick, 500);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
+    setAudioSettings(initial);
+    void api.setSpeed(initial.speed).catch(() => {});
+    void api.setEqualizer(initial.eq_gains, initial.eq_enabled).catch(() => {});
+    void api.setNormalization(initial.normalization).catch(() => {});
+    void api.setSeamless(initial.seamless).catch(() => {});
   }, []);
 
-  const playing = !player.paused && !player.empty;
+  const applyAudioSettings = (next: AudioSettings) => {
+    const previous = audioSettings;
+    setAudioSettings(next);
+    saveJSON("nd.audio", next);
+    if (next.speed !== previous.speed) {
+      void api.setSpeed(next.speed).catch(() => {});
+    }
+    if (next.normalization !== previous.normalization) {
+      void api.setNormalization(next.normalization).catch(() => {});
+    }
+    if (next.seamless !== previous.seamless) {
+      void api.setSeamless(next.seamless).catch(() => {});
+    }
+    const eqChanged =
+      next.eq_enabled !== previous.eq_enabled ||
+      next.eq_gains.some((gain, index) => gain !== previous.eq_gains[index]);
+    if (eqChanged) {
+      window.clearTimeout(eqTimerRef.current);
+      eqTimerRef.current = window.setTimeout(() => {
+        void api.setEqualizer(next.eq_gains, next.eq_enabled).catch(() => {});
+      }, 220);
+    }
+  };
+
+  // 播放器狀態改由 lib/playerStore 訂閱，App 不再每 500ms 重繪。
+
+  // 同步曲目資訊到 Windows 系統媒體控制（SMTC）
+  useEffect(() => {
+    if (!current) return;
+    void api
+      .mediaMetadata({
+        title: current.title,
+        artist: current.artist,
+        album: current.album,
+        cover: current.cover ?? null,
+        duration: current.duration,
+      })
+      .catch(() => {});
+  }, [current?.key]);
+
+  // 預取下載下一首，縮短切歌等待（無縫切換的一部分）
+  useEffect(() => {
+    if (queue.length === 0) return;
+    const next = queue[(queueIndex + 1) % queue.length];
+    if (next && next.source === "remote" && next.remoteId) {
+      void api.resolveSong(next.remoteId).catch(() => {});
+    }
+  }, [queue, queueIndex]);
+
+  const playing = !paused && !empty;
+
+  const recordHistory = (track: Track) => {
+    setHistory((current) => {
+      const next = [
+        track,
+        ...current.filter((item) => item.key !== track.key),
+      ].slice(0, 300);
+      saveJSON("nd.history", next);
+      return next;
+    });
+    setStats((current) => {
+      const previous = current[track.key];
+      const next = {
+        ...current,
+        [track.key]: {
+          track,
+          count: (previous?.count ?? 0) + 1,
+          last: Date.now(),
+        },
+      };
+      saveJSON("nd.stats", next);
+      return next;
+    });
+  };
 
   const playTrack = async (track: Track) => {
     const token = ++playRequest.current;
@@ -253,13 +450,21 @@ export default function App() {
       if (!path) throw new Error("找不到可播放的音訊檔案");
       if (token !== playRequest.current) return;
       await api.playPath(path);
+      void refreshPlayerState();
       setCurrent(track);
+      recordHistory(track);
+      retryRef.current = 0;
     } catch (err) {
       if (token === playRequest.current) toast(String(err));
     } finally {
       if (token === playRequest.current) setLoadingKey(null);
     }
   };
+  playTrackRef.current = playTrack;
+
+  useEffect(() => {
+    currentRef.current = current;
+  }, [current]);
 
   const playFromList = (tracks: Track[], index: number) => {
     if (tracks.length === 0) return;
@@ -269,17 +474,68 @@ export default function App() {
     void playTrack(tracks[safe]);
   };
 
+  const clearHistory = () => {
+    setHistory([]);
+    setStats({});
+    saveJSON("nd.history", []);
+    saveJSON("nd.stats", {});
+  };
+
+  const removeFromQueue = (index: number) => {
+    setQueue((previous) => previous.filter((_, position) => position !== index));
+    setQueueIndex((previous) => {
+      if (index < previous) return previous - 1;
+      if (index === previous) {
+        return Math.max(0, Math.min(previous, queue.length - 2));
+      }
+      return previous;
+    });
+  };
+
+  const clearQueue = () => {
+    setQueue([]);
+    setQueueIndex(0);
+  };
+
+  const reorderQueue = (from: number, to: number) => {
+    setQueue((previous) => {
+      if (from === to || from < 0 || from >= previous.length) return previous;
+      const next = [...previous];
+      const [item] = next.splice(from, 1);
+      next.splice(Math.min(Math.max(to, 0), next.length), 0, item);
+      return next;
+    });
+    setQueueIndex((previous) => {
+      if (previous === from) return to;
+      if (from < previous && to >= previous) return previous - 1;
+      if (from > previous && to <= previous) return previous + 1;
+      return previous;
+    });
+  };
+
   const togglePlay = () => {
     if (!current) {
       const source = queue.length > 0 ? queue : library;
       if (source.length > 0) playFromList(source, 0);
       return;
     }
-    if (player.empty) {
+    if (empty) {
       void playTrack(current);
       return;
     }
-    void api.togglePlayback();
+    void api.togglePlayback().then(() => refreshPlayerState());
+  };
+
+  const cyclePlayMode = () => {
+    setPlayMode((mode) =>
+      mode === "order"
+        ? "loop"
+        : mode === "loop"
+          ? "single"
+          : mode === "single"
+            ? "shuffle"
+            : "order"
+    );
   };
 
   nextRef.current = (auto = false) => {
@@ -308,7 +564,7 @@ export default function App() {
 
   const prevTrack = () => {
     if (!current) return;
-    if (player.position > 3) {
+    if (currentPlayerState().position > 3) {
       void api.seek(0);
       return;
     }
@@ -319,16 +575,46 @@ export default function App() {
     void playTrack(queue[index]);
   };
 
-  // 曲目結束自動下一首
+  mediaHandlersRef.current = {
+    toggle: togglePlay,
+    next: () => nextRef.current(false),
+    prev: prevTrack,
+    stop: () => {
+      void api.stopPlayback();
+    },
+    seek: (time) => {
+      void api.seek(Math.max(0, time)).catch(() => {});
+    },
+  };
+
+  // 曲目結束、播放錯誤恢復、系統媒體控制與 QQ 登入事件
   useEffect(() => {
     let unlistenEnded: (() => void) | undefined;
     let unlistenError: (() => void) | undefined;
     let unlistenQq: (() => void) | undefined;
+    let unlistenMedia: (() => void) | undefined;
+    let unlistenTray: (() => void) | undefined;
+    let unlistenDevice: (() => void) | undefined;
     void listen("playback-ended", () => nextRef.current(true)).then((fn) => {
       unlistenEnded = fn;
     });
     void listen<string>("player-error", (event) => {
-      toast(event.payload);
+      const track = currentRef.current;
+      if (!track || retryRef.current >= 2) {
+        retryRef.current = 0;
+        toast(event.payload);
+        return;
+      }
+      retryRef.current += 1;
+      const resumeAt = currentPlayerState().position;
+      toast("播放中斷，正在自動恢復…");
+      window.setTimeout(() => {
+        void playTrackRef.current(track).then(() => {
+          if (resumeAt > 0.5) {
+            void api.seek(Math.max(0, resumeAt - 1)).catch(() => {});
+          }
+        });
+      }, 600);
     }).then((fn) => {
       unlistenError = fn;
     });
@@ -342,16 +628,81 @@ export default function App() {
     }).then((fn) => {
       unlistenQq = fn;
     });
+    void listen<MediaControlPayload>("media-control", (event) => {
+      const payload = event.payload;
+      const handlers = mediaHandlersRef.current;
+      switch (payload.action) {
+        case "play":
+          void api
+            .getPlayerState()
+            .then((state) => {
+              if (state.paused && !state.empty) void api.togglePlayback();
+            })
+            .catch(() => {});
+          break;
+        case "pause":
+          void api
+            .getPlayerState()
+            .then((state) => {
+              if (!state.paused) void api.togglePlayback();
+            })
+            .catch(() => {});
+          break;
+        case "toggle":
+          handlers.toggle();
+          break;
+        case "next":
+          handlers.next();
+          break;
+        case "previous":
+          handlers.prev();
+          break;
+        case "stop":
+          handlers.stop();
+          break;
+        case "position":
+          if (typeof payload.position === "number") {
+            handlers.seek(payload.position);
+          }
+          break;
+        case "seek-by":
+          if (typeof payload.delta === "number") {
+            handlers.seek(currentPlayerState().position + payload.delta);
+          }
+          break;
+        default:
+          break;
+      }
+    }).then((fn) => {
+      unlistenMedia = fn;
+    });
+    void listen<string>("tray-action", (event) => {
+      const handlers = mediaHandlersRef.current;
+      if (event.payload === "toggle") handlers.toggle();
+      if (event.payload === "next") handlers.next();
+    }).then((fn) => {
+      unlistenTray = fn;
+    });
+    void listen<string>("audio-device-changed", () => {
+      toast("音訊裝置已變更，已暫停播放");
+    }).then((fn) => {
+      unlistenDevice = fn;
+    });
     return () => {
       unlistenEnded?.();
       unlistenError?.();
       unlistenQq?.();
+      unlistenMedia?.();
+      unlistenTray?.();
+      unlistenDevice?.();
     };
   }, []);
 
   const changeVolume = (value: number) => {
     setVolume(value);
     setMuted(value === 0);
+    saveJSON("nd.volume", value);
+    saveJSON("nd.muted", value === 0);
     if (value > 0) lastVolume.current = value;
     void api.setVolume(value).catch(() => {});
   };
@@ -361,10 +712,13 @@ export default function App() {
       const restored = lastVolume.current || 0.8;
       setMuted(false);
       setVolume(restored);
+      saveJSON("nd.volume", restored);
+      saveJSON("nd.muted", false);
       void api.setVolume(restored).catch(() => {});
     } else {
       lastVolume.current = volume;
       setMuted(true);
+      saveJSON("nd.muted", true);
       void api.setVolume(0).catch(() => {});
     }
   };
@@ -373,6 +727,11 @@ export default function App() {
   const favoriteSet = useMemo(
     () => new Set(favorites.map((track) => track.key)),
     [favorites]
+  );
+
+  const topStats = useMemo(
+    () => Object.values(stats).sort((a, b) => b.count - a.count),
+    [stats]
   );
 
   const toggleFavorite = (track: Track) => {
@@ -405,20 +764,57 @@ export default function App() {
     }
   };
 
-  // 搜尋
+  const openSongComments = (track: Track) => {
+    if (!track.remoteId) return;
+    setCommentsTarget({
+      title: track.title,
+      subtitle: track.artist,
+      thread: `R_SO_4_${track.remoteId}`,
+    });
+  };
+
+  // 搜尋：一次取回歌曲／歌手／專輯／歌單
   const doSearch = async () => {
     const keyword = query.trim();
     if (!keyword) return;
     setView("search");
     setSearching(true);
-    setSearchResults([]);
+    setSearchTab("songs");
     try {
-      const songs = await api.searchSongs(keyword, 50);
+      const [songs, artists, albums, playlists] = await Promise.all([
+        api.searchSongs(keyword, 50),
+        api.searchArtists(keyword, 30),
+        api.searchAlbums(keyword, 30),
+        api.searchPlaylists(keyword, 30),
+      ]);
       setSearchResults(songs.map(remoteToTrack));
+      setSearchArtists(artists);
+      setSearchAlbums(albums);
+      setSearchPlaylists(playlists);
     } catch (err) {
       toast(String(err));
     } finally {
       setSearching(false);
+    }
+  };
+
+  const openArtist = async (id: number) => {
+    setView("artist");
+    setArtistDetail(null);
+    try {
+      setArtistDetail(await api.artistDetail(id));
+    } catch (err) {
+      toast(String(err));
+    }
+  };
+
+  const openAlbum = async (id: number) => {
+    setView("album");
+    setAlbumDetail(null);
+    try {
+      setAlbumDetail(await api.albumDetail(id));
+    } catch (err) {
+      toast(String(err));
     }
   };
 
@@ -562,6 +958,21 @@ export default function App() {
     [library, albumFilter]
   );
 
+  const artistTracks = useMemo(
+    () => artistDetail?.songs.map(remoteToTrack) ?? [],
+    [artistDetail]
+  );
+  const albumTracks = useMemo(
+    () => albumDetail?.songs.map(remoteToTrack) ?? [],
+    [albumDetail]
+  );
+
+  const rankCategories = ["全部", "熱歌", "新歌", "飆升", "原創", "翻唱"];
+  const visibleToplists =
+    rankCategory === "全部"
+      ? toplists
+      : toplists.filter((playlist) => playlist.name.includes(rankCategory));
+
   const likeCurrent = current ? favoriteSet.has(current.key) : false;
 
   const sectionTitle = (title: string, extra?: string) => (
@@ -572,6 +983,25 @@ export default function App() {
   );
 
   const renderMain = () => {
+    if (view === "now") {
+      // 全屏歌詞開啟時暫停渲染沉浸頁，避免兩個視覺化與歌詞同時輪詢。
+      if (lyricsOpen) return <div className="h-full" />;
+      return (
+        <NowPlayingView
+          current={current}
+          playing={playing}
+          liked={likeCurrent}
+          onToggleLike={() => current && toggleFavorite(current)}
+          onOpenQueue={() => setQueueOpen(true)}
+          onOpenFullscreen={() => {
+            setLyricsOpen(true);
+            setQueueOpen(false);
+          }}
+          onSeek={(time) => void api.seek(time).catch(() => {})}
+        />
+      );
+    }
+
     if (view === "explore") {
       return (
         <div className="space-y-9 p-6">
@@ -581,7 +1011,7 @@ export default function App() {
                 探索
               </h1>
               <p className="mt-1 text-sm text-zinc-500">
-                本地專輯、每日推薦與熱門歌單
+                每日推薦、個性化歌單、排行榜與本地專輯
               </p>
             </div>
             <button
@@ -609,14 +1039,61 @@ export default function App() {
                 onPlay={(_, index) => playFromList(daily, index)}
                 onToggleFavorite={toggleFavorite}
                 onAddToPlaylist={setPickTrack}
+                onComments={openSongComments}
+              />
+            </section>
+          )}
+
+          {personalized.length > 0 && (
+            <section>
+              {sectionTitle("個性化推薦歌單")}
+              <PlaylistGrid
+                playlists={personalized}
+                onSelect={(p) => void openRemote(p)}
               />
             </section>
           )}
 
           {toplists.length > 0 && (
             <section>
-              {sectionTitle("熱門歌單")}
-              <PlaylistGrid playlists={toplists} onSelect={(p) => void openRemote(p)} />
+              <div className="mb-3 flex items-center justify-between">
+                {sectionTitle("排行榜")}
+                <div className="flex gap-1">
+                  {rankCategories.map((category) => (
+                    <button
+                      key={category}
+                      onClick={() => setRankCategory(category)}
+                      className={`rounded-full px-2.5 py-1 text-xs transition-colors ${
+                        rankCategory === category
+                          ? "bg-brand text-white"
+                          : "bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                      }`}
+                    >
+                      {category}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <PlaylistGrid
+                playlists={visibleToplists}
+                onSelect={(p) => void openRemote(p)}
+              />
+            </section>
+          )}
+
+          {newSongs.length > 0 && (
+            <section>
+              {sectionTitle("新歌推薦", `${newSongs.length} 首`)}
+              <SongTable
+                tracks={newSongs}
+                currentKey={current?.key}
+                favorites={favoriteSet}
+                loadingKey={loadingKey}
+                onPlay={(_, index) => playFromList(newSongs, index)}
+                onToggleFavorite={toggleFavorite}
+                onAddToPlaylist={setPickTrack}
+                onComments={openSongComments}
+              />
             </section>
           )}
 
@@ -638,7 +1115,7 @@ export default function App() {
 
     if (view === "library") {
       return (
-        <div className="p-6">
+        <div className="p-4 lg:p-6">
           <div className="mb-4 flex items-center justify-between">
             <div className="flex items-baseline gap-3">
               <h1 className="text-2xl font-bold text-zinc-100">本地音樂庫</h1>
@@ -677,6 +1154,7 @@ export default function App() {
             onPlay={(_, index) => playFromList(libraryTracks, index)}
             onToggleFavorite={toggleFavorite}
             onAddToPlaylist={setPickTrack}
+            onComments={openSongComments}
             emptyText="點右上角「掃描資料夾」加入音樂"
           />
         </div>
@@ -685,8 +1163,10 @@ export default function App() {
 
     if (view === "favorites") {
       return (
-        <div className="p-6">
-          <h1 className="mb-4 text-2xl font-bold text-zinc-100">最愛歌曲</h1>
+        <div className="p-4 lg:p-6">
+          <h1 className="mb-4 text-2xl font-bold text-zinc-100">
+            我喜歡的音樂
+          </h1>
           <SongTable
             tracks={favorites}
             currentKey={current?.key}
@@ -695,9 +1175,171 @@ export default function App() {
             onPlay={(_, index) => playFromList(favorites, index)}
             onToggleFavorite={toggleFavorite}
             onAddToPlaylist={setPickTrack}
+            onComments={openSongComments}
             emptyText="點歌曲右側的愛心收藏"
           />
         </div>
+      );
+    }
+
+    if (view === "history") {
+      const rows =
+        historyTab === "recent"
+          ? history
+          : topStats.slice(0, 100).map((item) => item.track);
+      return (
+        <div className="p-4 lg:p-6">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-baseline gap-3">
+              <h1 className="text-2xl font-bold text-zinc-100">聆聽紀錄</h1>
+              <span className="text-sm text-zinc-500">
+                {history.length} 首 · {Object.keys(stats).length} 首有統計
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="flex overflow-hidden rounded-full border border-white/10">
+                {(
+                  [
+                    { key: "recent", label: "最近播放" },
+                    { key: "top", label: "最常播放" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.key}
+                    onClick={() => setHistoryTab(item.key)}
+                    className={`px-3 py-1.5 text-xs transition-colors ${
+                      historyTab === item.key
+                        ? "bg-brand text-white"
+                        : "bg-white/5 text-zinc-400 hover:bg-white/10"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                onClick={clearHistory}
+                disabled={history.length === 0 && topStats.length === 0}
+                className="rounded-full bg-white/5 px-4 py-2 text-sm text-zinc-300 transition-colors hover:bg-white/10 disabled:opacity-40"
+              >
+                清除歷史
+              </button>
+            </div>
+          </div>
+
+          {rows.length === 0 ? (
+            <p className="py-16 text-center text-sm text-zinc-600">
+              播放過的歌曲會出現在這裡
+            </p>
+          ) : (
+            <div className="space-y-0.5">
+              {rows.map((track, index) => {
+                const stat = stats[track.key];
+                const active = track.key === current?.key;
+                return (
+                  <button
+                    key={`${track.key}-${index}`}
+                    onClick={() => playFromList(rows, index)}
+                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-white/5 ${
+                      active ? "bg-brand/10" : ""
+                    }`}
+                  >
+                    <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-zinc-600">
+                      {index + 1}
+                    </span>
+                    <span className="h-10 w-10 shrink-0 overflow-hidden rounded bg-zinc-800">
+                      {track.cover ? (
+                        <img
+                          src={coverSrc(track.cover)}
+                          alt=""
+                          className="h-full w-full object-cover"
+                        />
+                      ) : null}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={`truncate text-sm ${
+                            active ? "text-brand" : "text-zinc-200"
+                          }`}
+                        >
+                          {track.title}
+                        </span>
+                        {track.vip && (
+                          <span className="shrink-0 rounded border border-amber-400/50 bg-amber-400/10 px-1 text-[10px] leading-4 text-amber-400">
+                            VIP
+                          </span>
+                        )}
+                      </span>
+                      <span className="block truncate text-[11px] text-zinc-600">
+                        {track.artist}
+                      </span>
+                    </span>
+                    <span className="hidden w-24 shrink-0 text-right text-[11px] text-zinc-500 sm:block">
+                      {formatPlayedAt(stat?.last)}
+                    </span>
+                    <span className="w-16 shrink-0 text-right text-[11px] text-zinc-500">
+                      {stat ? `${stat.count} 次` : "—"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (view === "collections") {
+      return (
+        <div className="p-4 lg:p-6">
+          <h1 className="mb-4 text-2xl font-bold text-zinc-100">收藏歌單</h1>
+          {!account ? (
+            <div className="flex h-40 flex-col items-center justify-center gap-3 text-sm text-zinc-600">
+              <p>登入網易雲後可查看收藏的歌單</p>
+              <button
+                onClick={() => setLoginOpen(true)}
+                className="rounded-full bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand/90"
+              >
+                登入
+              </button>
+            </div>
+          ) : subscribed.length === 0 ? (
+            <p className="py-16 text-center text-sm text-zinc-600">
+              尚未收藏任何歌單
+            </p>
+          ) : (
+            <PlaylistGrid
+              playlists={subscribed}
+              onSelect={(p) => void openRemote(p)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    if (view === "settings") {
+      return (
+        <SettingsView
+          account={account}
+          historyCount={history.length}
+          volume={muted ? 0 : volume}
+          speed={audioSettings.speed}
+          playMode={playMode}
+          onVolume={changeVolume}
+          onSpeed={(value) =>
+            applyAudioSettings({ ...audioSettings, speed: value })
+          }
+          onPlayMode={setPlayMode}
+          onOpenAudio={() => setAudioOpen(true)}
+          onOpenLyrics={() => {
+            setLyricsOpen(true);
+            setQueueOpen(false);
+          }}
+          onClearHistory={clearHistory}
+          onLogin={() => setLoginOpen(true)}
+          onLogout={() => void logout()}
+        />
       );
     }
 
@@ -710,7 +1352,7 @@ export default function App() {
         );
       }
       return (
-        <div className="p-6">
+        <div className="p-4 lg:p-6">
           <div className="mb-4 flex items-center gap-4">
             <div className="flex h-16 w-16 items-center justify-center rounded-xl bg-brand/20 text-brand">
               <Music2 className="h-7 w-7" />
@@ -755,6 +1397,7 @@ export default function App() {
             loadingKey={loadingKey}
             onPlay={(_, index) => playFromList(activePlaylist.tracks, index)}
             onToggleFavorite={toggleFavorite}
+            onComments={openSongComments}
             onRemove={
               activePlaylist.special
                 ? undefined
@@ -767,34 +1410,290 @@ export default function App() {
     }
 
     if (view === "search") {
+      const tabs = [
+        { id: "songs" as const, label: "單曲", count: searchResults.length },
+        { id: "artists" as const, label: "歌手", count: searchArtists.length },
+        { id: "albums" as const, label: "專輯", count: searchAlbums.length },
+        {
+          id: "playlists" as const,
+          label: "歌單",
+          count: searchPlaylists.length,
+        },
+      ];
       return (
-        <div className="p-6">
+        <div className="p-4 lg:p-6">
           <h1 className="mb-1 text-2xl font-bold text-zinc-100">搜尋結果</h1>
           <p className="mb-4 text-sm text-zinc-500">
-            「{query}」{searching ? "搜尋中…" : `${searchResults.length} 首`}
+            「{query}」
+            {searching ? "搜尋中…" : "可切換單曲／歌手／專輯／歌單"}
           </p>
+
+          <div className="mb-4 flex gap-2">
+            {tabs.map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setSearchTab(tab.id)}
+                className={`rounded-full px-3 py-1.5 text-xs transition-colors ${
+                  searchTab === tab.id
+                    ? "bg-brand text-white"
+                    : "bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                }`}
+              >
+                {tab.label} {tab.count}
+              </button>
+            ))}
+          </div>
+
           {searching ? (
             <div className="flex h-40 items-center justify-center">
               <Loader2 className="h-6 w-6 animate-spin text-brand" />
             </div>
           ) : (
-            <SongTable
-              tracks={searchResults}
-              currentKey={current?.key}
-              favorites={favoriteSet}
-              loadingKey={loadingKey}
-              onPlay={(_, index) => playFromList(searchResults, index)}
-              onToggleFavorite={toggleFavorite}
-              onAddToPlaylist={setPickTrack}
-              emptyText="找不到歌曲"
-            />
+            <>
+              {searchTab === "songs" && (
+                <SongTable
+                  tracks={searchResults}
+                  currentKey={current?.key}
+                  favorites={favoriteSet}
+                  loadingKey={loadingKey}
+                  onPlay={(_, index) => playFromList(searchResults, index)}
+                  onToggleFavorite={toggleFavorite}
+                  onAddToPlaylist={setPickTrack}
+                  onComments={openSongComments}
+                  emptyText="找不到歌曲"
+                />
+              )}
+
+              {searchTab === "artists" &&
+                (searchArtists.length === 0 ? (
+                  <p className="py-16 text-center text-sm text-zinc-600">
+                    找不到歌手
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+                    {searchArtists.map((artist) => (
+                      <button
+                        key={artist.id}
+                        onClick={() => void openArtist(artist.id)}
+                        className="group text-left"
+                      >
+                        <div className="aspect-square overflow-hidden rounded-xl bg-zinc-800">
+                          {artist.avatar ? (
+                            <img
+                              src={artist.avatar}
+                              alt=""
+                              className="h-full w-full object-cover transition-transform group-hover:scale-105"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                              <UserRound className="h-10 w-10" />
+                            </div>
+                          )}
+                        </div>
+                        <p className="mt-2 truncate text-sm text-zinc-200">
+                          {artist.name}
+                        </p>
+                        <p className="text-xs text-zinc-500">
+                          {artist.music_size} 首 · {artist.album_size} 張專輯
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+
+              {searchTab === "albums" &&
+                (searchAlbums.length === 0 ? (
+                  <p className="py-16 text-center text-sm text-zinc-600">
+                    找不到專輯
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+                    {searchAlbums.map((album) => (
+                      <button
+                        key={album.id}
+                        onClick={() => void openAlbum(album.id)}
+                        className="group text-left"
+                      >
+                        <div className="aspect-square overflow-hidden rounded-xl bg-zinc-800">
+                          {album.cover ? (
+                            <img
+                              src={album.cover}
+                              alt=""
+                              className="h-full w-full object-cover transition-transform group-hover:scale-105"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                              <Music2 className="h-8 w-8" />
+                            </div>
+                          )}
+                        </div>
+                        <p className="mt-2 truncate text-sm text-zinc-200">
+                          {album.name}
+                        </p>
+                        <p className="truncate text-xs text-zinc-500">
+                          {album.artist}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+
+              {searchTab === "playlists" &&
+                (searchPlaylists.length === 0 ? (
+                  <p className="py-16 text-center text-sm text-zinc-600">
+                    找不到歌單
+                  </p>
+                ) : (
+                  <PlaylistGrid
+                    playlists={searchPlaylists}
+                    onSelect={(p) => void openRemote(p)}
+                  />
+                ))}
+            </>
           )}
         </div>
       );
     }
 
+    if (view === "artist") {
+      if (!artistDetail) {
+        return (
+          <div className="flex h-full items-center justify-center">
+            <Loader2 className="h-6 w-6 animate-spin text-brand" />
+          </div>
+        );
+      }
+      const { artist } = artistDetail;
+      return (
+        <div className="p-4 lg:p-6">
+          <div className="mb-5 flex items-end gap-5">
+            <div className="h-28 w-28 shrink-0 overflow-hidden rounded-full bg-zinc-800">
+              {artist.avatar ? (
+                <img
+                  src={artist.avatar}
+                  alt=""
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                  <UserRound className="h-10 w-10" />
+                </div>
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-2xl font-bold text-zinc-100">
+                {artist.name}
+              </h1>
+              <p className="mt-1 text-sm text-zinc-500">
+                {artist.music_size} 首歌曲 · {artist.album_size} 張專輯
+              </p>
+              {artist.brief && (
+                <p className="mt-1 line-clamp-2 text-xs text-zinc-500">
+                  {artist.brief}
+                </p>
+              )}
+            </div>
+            <button
+              onClick={() => playFromList(artistTracks, 0)}
+              disabled={artistTracks.length === 0}
+              className="flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand/90 disabled:opacity-50"
+            >
+              <Play className="h-4 w-4 fill-current" />
+              播放全部
+            </button>
+          </div>
+          <SongTable
+            tracks={artistTracks}
+            currentKey={current?.key}
+            favorites={favoriteSet}
+            loadingKey={loadingKey}
+            onPlay={(_, index) => playFromList(artistTracks, index)}
+            onToggleFavorite={toggleFavorite}
+            onAddToPlaylist={setPickTrack}
+            onComments={openSongComments}
+            emptyText="這位歌手暫時沒有可播放的歌曲"
+          />
+        </div>
+      );
+    }
+
+    if (view === "album") {
+      if (!albumDetail) {
+        return (
+          <div className="flex h-full items-center justify-center">
+            <Loader2 className="h-6 w-6 animate-spin text-brand" />
+          </div>
+        );
+      }
+      const { album } = albumDetail;
+      return (
+        <div className="p-4 lg:p-6">
+          <div className="mb-5 flex items-end gap-5">
+            <div className="h-28 w-28 shrink-0 overflow-hidden rounded-xl bg-zinc-800">
+              {album.cover ? (
+                <img
+                  src={album.cover}
+                  alt=""
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                  <Music2 className="h-9 w-9" />
+                </div>
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-2xl font-bold text-zinc-100">
+                {album.name}
+              </h1>
+              <p className="mt-1 text-sm text-zinc-500">
+                {album.artist} · {album.track_count} 首
+                {album.publish_time
+                  ? ` · ${new Date(album.publish_time).getFullYear()}`
+                  : ""}
+              </p>
+            </div>
+            <div className="flex shrink-0 gap-2">
+              <button
+                onClick={() =>
+                  setCommentsTarget({
+                    title: album.name,
+                    subtitle: "專輯評論",
+                    thread: `R_AL_3_${album.id}`,
+                  })
+                }
+                className="flex items-center gap-2 rounded-full bg-white/5 px-4 py-2 text-sm text-zinc-300 hover:bg-white/10"
+              >
+                <MessageSquare className="h-4 w-4" />
+                評論
+              </button>
+              <button
+                onClick={() => playFromList(albumTracks, 0)}
+                disabled={albumTracks.length === 0}
+                className="flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand/90 disabled:opacity-50"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                播放全部
+              </button>
+            </div>
+          </div>
+          <SongTable
+            tracks={albumTracks}
+            currentKey={current?.key}
+            favorites={favoriteSet}
+            loadingKey={loadingKey}
+            onPlay={(_, index) => playFromList(albumTracks, index)}
+            onToggleFavorite={toggleFavorite}
+            onAddToPlaylist={setPickTrack}
+            onComments={openSongComments}
+            emptyText="這張專輯暫時沒有可播放的歌曲"
+          />
+        </div>
+      );
+    }
+
     return (
-      <div className="p-6">
+      <div className="p-4 lg:p-6">
         {remoteDetail ? (
           <>
             <div className="mb-5 flex items-center gap-4">
@@ -820,14 +1719,29 @@ export default function App() {
                   {remoteDetail.info.track_count} 首
                 </p>
               </div>
-              <button
-                onClick={() => playFromList(remoteDetail.tracks, 0)}
-                disabled={remoteDetail.tracks.length === 0}
-                className="flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand/90 disabled:opacity-50"
-              >
-                <Play className="h-4 w-4 fill-current" />
-                播放全部
-              </button>
+              <div className="flex shrink-0 gap-2">
+                <button
+                  onClick={() =>
+                    setCommentsTarget({
+                      title: remoteDetail.info.name,
+                      subtitle: "歌單評論",
+                      thread: `A_PL_0_${remoteDetail.info.id}`,
+                    })
+                  }
+                  className="flex items-center gap-2 rounded-full bg-white/5 px-4 py-2 text-sm text-zinc-300 hover:bg-white/10"
+                >
+                  <MessageSquare className="h-4 w-4" />
+                  評論
+                </button>
+                <button
+                  onClick={() => playFromList(remoteDetail.tracks, 0)}
+                  disabled={remoteDetail.tracks.length === 0}
+                  className="flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand/90 disabled:opacity-50"
+                >
+                  <Play className="h-4 w-4 fill-current" />
+                  播放全部
+                </button>
+              </div>
             </div>
             <SongTable
               tracks={remoteDetail.tracks}
@@ -837,6 +1751,7 @@ export default function App() {
               onPlay={(_, index) => playFromList(remoteDetail.tracks, index)}
               onToggleFavorite={toggleFavorite}
               onAddToPlaylist={setPickTrack}
+              onComments={openSongComments}
             />
           </>
         ) : (
@@ -853,7 +1768,11 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-zinc-950">
+    <div
+      className={`flex h-screen flex-col overflow-hidden ${
+        ui.theme === "black" ? "theme-black bg-black" : "bg-zinc-950"
+      } ${ui.animations ? "" : "reduce-motion"}`}
+    >
       <Titlebar query={query} onQuery={setQuery} onSearch={() => void doSearch()} />
 
       <div className="flex min-h-0 flex-1">
@@ -896,16 +1815,10 @@ export default function App() {
               setQueueIndex(index);
               void playTrack(queue[index]);
             }}
+            onRemove={removeFromQueue}
+            onClear={clearQueue}
+            onReorder={reorderQueue}
             onClose={() => setQueueOpen(false)}
-          />
-        )}
-
-        {lyricsOpen && (
-          <LyricsPanel
-            track={current}
-            position={player.position}
-            onSeek={(time) => void api.seek(time).catch(() => {})}
-            onClose={() => setLyricsOpen(false)}
           />
         )}
       </div>
@@ -915,10 +1828,7 @@ export default function App() {
         playing={playing}
         loading={loadingKey !== null}
         liked={likeCurrent}
-        shuffle={shuffle}
-        repeat={repeat}
-        position={player.position}
-        duration={player.duration || current?.duration || 0}
+        playMode={playMode}
         volume={volume}
         muted={muted}
         queueOpen={queueOpen}
@@ -927,12 +1837,8 @@ export default function App() {
         onPrev={prevTrack}
         onNext={() => nextRef.current(false)}
         onToggle={togglePlay}
-        onToggleShuffle={() => setShuffle((v) => !v)}
-        onCycleRepeat={() =>
-          setRepeat((mode) =>
-            mode === "off" ? "all" : mode === "all" ? "one" : "off"
-          )
-        }
+        onCyclePlayMode={cyclePlayMode}
+        onOpenAudioSettings={() => setAudioOpen(true)}
         onSeek={(position) => void api.seek(position).catch(() => {})}
         onVolume={changeVolume}
         onToggleMute={toggleMute}
@@ -940,11 +1846,36 @@ export default function App() {
           setQueueOpen((value) => !value);
           setLyricsOpen(false);
         }}
+        onOpenComments={() => {
+          if (current) openSongComments(current);
+        }}
+        commentsEnabled={!!current?.remoteId}
         onToggleLyrics={() => {
           setLyricsOpen((value) => !value);
           setQueueOpen(false);
         }}
       />
+
+      {lyricsOpen && (
+        <LyricsPanel
+          track={current}
+          playing={playing}
+          loading={loadingKey !== null}
+          liked={likeCurrent}
+          volume={volume}
+          muted={muted}
+          playMode={playMode}
+          onToggleLike={() => current && toggleFavorite(current)}
+          onPrev={prevTrack}
+          onNext={() => nextRef.current(false)}
+          onToggle={togglePlay}
+          onSeek={(time) => void api.seek(time).catch(() => {})}
+          onVolume={changeVolume}
+          onToggleMute={toggleMute}
+          onCyclePlayMode={cyclePlayMode}
+          onClose={() => setLyricsOpen(false)}
+        />
+      )}
 
       {/* 對話框 */}
       {loginOpen && (
@@ -956,10 +1887,43 @@ export default function App() {
         />
       )}
 
-      {profileOpen && account && (
+      {(profileOpen || otherProfileUid !== null) && account && (
         <ProfileDialog
           account={account}
-          onCancel={() => setProfileOpen(false)}
+          uid={otherProfileUid ?? undefined}
+          onCancel={() => {
+            setProfileOpen(false);
+            setOtherProfileUid(null);
+          }}
+          onOpenPlaylist={(playlist) => {
+            setProfileOpen(false);
+            setOtherProfileUid(null);
+            void openRemote(playlist);
+          }}
+          onPlayRank={(tracks, index) => {
+            setProfileOpen(false);
+            setOtherProfileUid(null);
+            playFromList(tracks, index);
+          }}
+        />
+      )}
+
+      {audioOpen && (
+        <AudioSettingsDialog
+          settings={audioSettings}
+          onChange={applyAudioSettings}
+          onClose={() => setAudioOpen(false)}
+        />
+      )}
+
+      {commentsTarget && (
+        <CommentsDialog
+          target={commentsTarget}
+          onClose={() => setCommentsTarget(null)}
+          onOpenUser={(uid) => {
+            setCommentsTarget(null);
+            setOtherProfileUid(uid);
+          }}
         />
       )}
 

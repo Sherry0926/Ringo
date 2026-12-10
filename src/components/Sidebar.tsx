@@ -1,7 +1,10 @@
 import {
+  Bookmark,
   Cloud,
   Compass,
+  Disc3,
   Heart,
+  History,
   Library,
   ListMusic,
   Loader2,
@@ -9,6 +12,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Settings2,
   Trash2,
   UserCircle2,
 } from "lucide-react";
@@ -17,7 +21,7 @@ import type { AccountInfo, UserPlaylist, ViewKind } from "../types";
 
 interface Props {
   view: ViewKind;
-  onNav: (view: "explore" | "library" | "favorites") => void;
+  onNav: (view: ViewKind) => void;
   playlists: UserPlaylist[];
   activePlaylistId: string | null;
   onSelectPlaylist: (id: string) => void;
@@ -86,6 +90,12 @@ export default function Sidebar(props: Props) {
           onClick={() => onNav("explore")}
         />
         <NavItem
+          active={view === "now"}
+          icon={<Disc3 className="h-4 w-4" />}
+          label="正在播放"
+          onClick={() => onNav("now")}
+        />
+        <NavItem
           active={view === "library"}
           icon={<Library className="h-4 w-4" />}
           label="本地音樂庫"
@@ -94,8 +104,26 @@ export default function Sidebar(props: Props) {
         <NavItem
           active={view === "favorites"}
           icon={<Heart className="h-4 w-4" />}
-          label="最愛歌曲"
+          label="我喜歡的音樂"
           onClick={() => onNav("favorites")}
+        />
+        <NavItem
+          active={view === "history"}
+          icon={<History className="h-4 w-4" />}
+          label="聆聽紀錄"
+          onClick={() => onNav("history")}
+        />
+        <NavItem
+          active={view === "collections"}
+          icon={<Bookmark className="h-4 w-4" />}
+          label="收藏歌單"
+          onClick={() => onNav("collections")}
+        />
+        <NavItem
+          active={view === "settings"}
+          icon={<Settings2 className="h-4 w-4" />}
+          label="設定"
+          onClick={() => onNav("settings")}
         />
       </nav>
 

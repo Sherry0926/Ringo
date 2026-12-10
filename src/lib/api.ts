@@ -1,11 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountInfo,
+  AlbumDetail,
+  ArtistDetail,
+  AudioSettings,
+  CacheStats,
+  CommentsPayload,
+  ListenRank,
   LyricPayload,
   PlayerState,
   QqLoginResult,
   QrLoginKey,
   QrLoginState,
+  RemoteAlbum,
+  RemoteArtist,
   RemotePlaylist,
   RemoteSong,
   Track,
@@ -19,6 +27,30 @@ export const api = {
   seek: (position: number) => invoke<void>("seek", { position }),
   setVolume: (volume: number) => invoke<void>("set_volume", { volume }),
   getPlayerState: () => invoke<PlayerState>("get_player_state"),
+  spectrum: () => invoke<number[]>("get_spectrum"),
+
+  getAudioSettings: () => invoke<AudioSettings>("get_audio_settings"),
+  hardwareAcceleration: () => invoke<boolean>("get_hardware_acceleration"),
+  setHardwareAcceleration: (enabled: boolean) =>
+    invoke<void>("set_hardware_acceleration", { enabled }),
+  restartApp: () => invoke<void>("restart_app"),
+  setSpeed: (speed: number) =>
+    invoke<void>("set_playback_speed", { speed }),
+  setEqualizer: (gains: number[], enabled: boolean) =>
+    invoke<void>("set_equalizer", { gains, enabled }),
+  setNormalization: (enabled: boolean) =>
+    invoke<void>("set_normalization", { enabled }),
+  setSeamless: (enabled: boolean) => invoke<void>("set_seamless", { enabled }),
+  cacheStats: () => invoke<CacheStats>("cache_stats"),
+  clearCache: () => invoke<number>("clear_cache"),
+  mediaMetadata: (payload: {
+    title: string;
+    artist: string;
+    album: string;
+    cover: string | null;
+    duration: number;
+  }) => invoke<void>("media_set_metadata", payload),
+  openExternal: (url: string) => invoke<void>("open_external", { url }),
 
   scanLibrary: (dir: string) => invoke<Track[]>("scan_library", { dir }),
 
@@ -26,6 +58,26 @@ export const api = {
     invoke<RemoteSong[]>("online_search_songs", { keyword, limit }),
   searchPlaylists: (keyword: string, limit = 30) =>
     invoke<RemotePlaylist[]>("online_search_playlists", { keyword, limit }),
+  searchArtists: (keyword: string, limit = 30) =>
+    invoke<RemoteArtist[]>("online_search_artists", { keyword, limit }),
+  searchAlbums: (keyword: string, limit = 30) =>
+    invoke<RemoteAlbum[]>("online_search_albums", { keyword, limit }),
+  artistDetail: (id: number) =>
+    invoke<ArtistDetail>("online_artist_detail", { id }),
+  albumDetail: (id: number) =>
+    invoke<AlbumDetail>("online_album_detail", { id }),
+  personalizedPlaylists: (limit = 12) =>
+    invoke<RemotePlaylist[]>("online_personalized_playlists", { limit }),
+  subscribedPlaylists: () =>
+    invoke<RemotePlaylist[]>("online_subscribed_playlists"),
+  newSongs: (limit = 12) =>
+    invoke<RemoteSong[]>("online_new_songs", { limit }),
+  resourceComments: (thread: string, limit = 30, offset = 0) =>
+    invoke<CommentsPayload>("online_resource_comments", {
+      thread,
+      limit,
+      offset,
+    }),
   playlistDetail: (id: number) =>
     invoke<{ info: RemotePlaylist; tracks: RemoteSong[] }>(
       "online_playlist_detail",
@@ -36,7 +88,12 @@ export const api = {
   login: (username: string, password: string) =>
     invoke<AccountInfo>("online_login", { username, password }),
   account: () => invoke<AccountInfo | null>("online_account"),
-  userProfile: () => invoke<UserProfile | null>("online_user_profile"),
+  userProfile: (uid?: number) =>
+    invoke<UserProfile | null>("online_user_profile", { uid: uid ?? null }),
+  userPlaylists: (uid: number) =>
+    invoke<RemotePlaylist[]>("online_user_playlists", { uid }),
+  listenRank: (uid?: number) =>
+    invoke<ListenRank>("online_listen_rank", { uid: uid ?? null }),
   logout: () => invoke<void>("online_logout"),
   resolveSong: (id: number) => invoke<string>("resolve_online_song", { id }),
 

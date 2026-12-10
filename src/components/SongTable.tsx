@@ -1,6 +1,7 @@
 import {
   Heart,
   Loader2,
+  MessageSquare,
   Music2,
   Play,
   Plus,
@@ -8,6 +9,7 @@ import {
 } from "lucide-react";
 import { coverSrc, fmtTime } from "../lib/format";
 import type { Track } from "../types";
+import VipBadge from "./VipBadge";
 
 interface Props {
   tracks: Track[];
@@ -17,6 +19,7 @@ interface Props {
   onPlay: (track: Track, index: number) => void;
   onToggleFavorite: (track: Track) => void;
   onAddToPlaylist?: (track: Track) => void;
+  onComments?: (track: Track) => void;
   onRemove?: (track: Track) => void;
   emptyText?: string;
 }
@@ -29,6 +32,7 @@ export default function SongTable({
   onPlay,
   onToggleFavorite,
   onAddToPlaylist,
+  onComments,
   onRemove,
   emptyText = "這裡還沒有歌曲",
 }: Props) {
@@ -43,7 +47,7 @@ export default function SongTable({
 
   return (
     <div className="w-full">
-      <div className="grid grid-cols-[48px_minmax(0,1fr)_180px_120px_58px_88px] items-center gap-2 border-b border-white/5 px-3 pb-2 text-[11px] uppercase tracking-wider text-zinc-500">
+      <div className="grid grid-cols-[48px_minmax(0,1fr)_180px_120px_58px_104px] items-center gap-2 border-b border-white/5 px-3 pb-2 text-[11px] uppercase tracking-wider text-zinc-500">
         <span className="text-center">#</span>
         <span>歌名 / 歌手</span>
         <span>專輯</span>
@@ -60,7 +64,7 @@ export default function SongTable({
           <div
             key={track.key}
             onDoubleClick={() => onPlay(track, index)}
-            className={`group grid grid-cols-[48px_minmax(0,1fr)_180px_120px_58px_88px] items-center gap-2 rounded-md px-3 py-1.5 text-sm transition-colors ${
+            className={`group grid grid-cols-[48px_minmax(0,1fr)_180px_120px_58px_104px] items-center gap-2 rounded-md px-3 py-1.5 text-sm transition-colors ${
               active ? "bg-white/10" : "hover:bg-white/5"
             }`}
           >
@@ -98,13 +102,16 @@ export default function SongTable({
                 )}
               </div>
               <div className="min-w-0">
-                <p
-                  className={`truncate font-medium ${
-                    active ? "text-brand" : "text-zinc-100"
-                  }`}
-                >
-                  {track.title}
-                </p>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <p
+                    className={`truncate font-medium ${
+                      active ? "text-brand" : "text-zinc-100"
+                    }`}
+                  >
+                    {track.title}
+                  </p>
+                  {track.vip && <VipBadge />}
+                </div>
                 <p className="truncate text-xs text-zinc-500">{track.artist}</p>
               </div>
             </div>
@@ -127,6 +134,15 @@ export default function SongTable({
             </button>
 
             <div className="flex items-center justify-end gap-1">
+              {onComments && track.source === "remote" && (
+                <button
+                  onClick={() => onComments(track)}
+                  title="查看評論"
+                  className="flex h-7 w-7 items-center justify-center rounded text-zinc-600 transition-colors hover:bg-white/10 hover:text-zinc-200"
+                >
+                  <MessageSquare className="h-4 w-4" />
+                </button>
+              )}
               {onAddToPlaylist && (
                 <button
                   onClick={() => onAddToPlaylist(track)}

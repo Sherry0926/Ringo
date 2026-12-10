@@ -13,7 +13,7 @@ export default function Titlebar({ query, onQuery, onSearch }: Props) {
   return (
     <header
       data-tauri-drag-region
-      className="flex h-10 shrink-0 items-center gap-3 border-b border-white/5 bg-zinc-900/80 px-3 backdrop-blur-md"
+      className="flex h-10 shrink-0 items-center gap-3 border-b border-white/5 bg-zinc-900 px-3"
     >
       <div className="flex items-center gap-2" data-tauri-drag-region>
         <div className="flex h-6 w-6 items-center justify-center rounded-full bg-brand text-[10px] font-bold text-white">

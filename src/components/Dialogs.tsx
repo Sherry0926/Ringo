@@ -3,6 +3,7 @@ import {
   ListMusic,
   Loader2,
   MessageCircle,
+  Music2,
   Plus,
   QrCode,
   RefreshCw,
@@ -13,7 +14,16 @@ import QRCode from "qrcode";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "../lib/api";
-import type { AccountInfo, UserPlaylist, UserProfile } from "../types";
+import { remoteToTrack } from "../types";
+import VipBadge from "./VipBadge";
+import type {
+  AccountInfo,
+  ListenRank,
+  RemotePlaylist,
+  Track,
+  UserPlaylist,
+  UserProfile,
+} from "../types";
 
 function Overlay({
   children,
@@ -410,7 +420,17 @@ export function LoginDialog({
           </div>
         )}
 
-        <div className="mt-4 flex justify-end">
+        <div className="mt-4 flex items-center justify-between">
+          <button
+            onClick={() => {
+              void api
+                .openExternal("https://music.163.com/#/register")
+                .catch(() => {});
+            }}
+            className="text-xs text-zinc-500 underline-offset-2 hover:text-brand hover:underline"
+          >
+            還沒有帳號？前往網易雲官方註冊
+          </button>
           <button
             onClick={onCancel}
             className="rounded-lg px-4 py-1.5 text-sm text-zinc-400 hover:bg-white/5"
@@ -425,64 +445,122 @@ export function LoginDialog({
 
 export function ProfileDialog({
   account,
+  uid,
   onCancel,
+  onOpenPlaylist,
+  onPlayRank,
 }: {
   account: AccountInfo;
+  uid?: number;
   onCancel: () => void;
+  onOpenPlaylist?: (playlist: RemotePlaylist) => void;
+  onPlayRank?: (tracks: Track[], index: number) => void;
 }) {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [error, setError] = useState("");
+  const [created, setCreated] = useState<RemotePlaylist[]>([]);
+  const [collected, setCollected] = useState<RemotePlaylist[]>([]);
+  const [rank, setRank] = useState<ListenRank | null>(null);
+  const [rankPeriod, setRankPeriod] = useState<"all" | "week">("all");
+  const [tab, setTab] = useState<"created" | "collected" | "rank">("created");
+
+  const targetUid = uid ?? account.uid;
+  const isSelf = targetUid === account.uid;
+  const ranked = rankPeriod === "all" ? rank?.all ?? [] : rank?.week ?? [];
+  const rankTracks = ranked.map((item) => remoteToTrack(item.song));
 
   useEffect(() => {
     let cancelled = false;
+    setProfile(null);
+    setError("");
+    setTab("created");
+    setRankPeriod("all");
     void api
-      .userProfile()
+      .userProfile(targetUid)
       .then((value) => {
         if (!cancelled) setProfile(value);
+        if (!cancelled && !value) setError("無法取得該用戶的個人檔案");
       })
       .catch((err) => {
         if (!cancelled) setError(String(err));
       });
+    void api
+      .userPlaylists(targetUid)
+      .then((value) => {
+        if (cancelled) return;
+        // creator_id 才是歌單真正建立者；subscribed 只代表「目前登入者」是否收藏，
+        // 不能用來判斷目標用戶的自建歌單。
+        setCreated(
+          value.filter(
+            (item) =>
+              !item.special &&
+              (item.creator_id
+                ? item.creator_id === targetUid
+                : !item.subscribed)
+          )
+        );
+        setCollected(
+          isSelf
+            ? value.filter(
+                (item) =>
+                  !item.special &&
+                  (item.creator_id
+                    ? item.creator_id !== targetUid
+                    : item.subscribed)
+              )
+            : []
+        );
+      })
+      .catch(() => {});
+    void api
+      .listenRank(targetUid)
+      .then((value) => {
+        if (!cancelled) setRank(value);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [targetUid, isSelf]);
 
   const avatar = profile?.avatar ?? account.avatar;
   const nickname = profile?.nickname ?? account.nickname;
-  const uid = profile?.uid ?? account.uid;
+  const displayUid = profile?.uid ?? targetUid;
 
   return (
     <Overlay onClose={onCancel}>
-      <div className="w-[420px] overflow-hidden rounded-xl border border-white/10 bg-zinc-900 shadow-2xl">
-        <div className="relative h-24 bg-gradient-to-r from-brand/40 to-zinc-800">
-          {profile?.background && (
-            <img
-              src={profile.background}
-              alt=""
-              className="h-full w-full object-cover opacity-60"
-            />
-          )}
-          <button
-            onClick={onCancel}
-            className="absolute right-3 top-3 rounded bg-black/30 p-1 text-zinc-300 hover:bg-black/50 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+      <div className="max-h-[85vh] w-[460px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-white/10 bg-zinc-900 shadow-2xl">
+        <div className="relative">
+          <div className="relative h-28 overflow-hidden rounded-t-xl bg-gradient-to-r from-brand/40 to-zinc-800">
+            {profile?.background && (
+              <img
+                src={profile.background}
+                alt=""
+                className="h-full w-full object-cover opacity-60"
+              />
+            )}
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-zinc-900/90 via-zinc-900/40 to-transparent" />
+            <button
+              onClick={onCancel}
+              className="absolute right-3 top-3 z-30 rounded bg-black/30 p-1 text-zinc-300 hover:bg-black/50 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="absolute left-5 top-[4.5rem] z-30 h-20 w-20 overflow-hidden rounded-full border-4 border-zinc-900 bg-zinc-800 shadow-lg">
+            {avatar ? (
+              <img src={avatar} alt="" className="h-full w-full object-cover" />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                <UserCircle2 className="h-8 w-8" />
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="px-5 pb-5">
-          <div className="-mt-8 flex items-end gap-3">
-            <div className="h-20 w-20 overflow-hidden rounded-full border-4 border-zinc-900 bg-zinc-800">
-              {avatar ? (
-                <img src={avatar} alt="" className="h-full w-full object-cover" />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-zinc-600">
-                  <UserCircle2 className="h-8 w-8" />
-                </div>
-              )}
-            </div>
-            <div className="min-w-0 flex-1 pb-1">
+        <div className="relative z-10 -mt-10 px-5 pb-5">
+          <div className="flex h-20 items-center pl-[5.75rem]">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <h3 className="truncate text-lg font-semibold text-zinc-100">
                   {nickname}
@@ -493,8 +571,8 @@ export function ProfileDialog({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-zinc-500">
-                UID {uid}
+              <p className="text-xs text-zinc-400">
+                UID {displayUid}
                 {profile != null && profile.level > 0
                   ? ` · Lv.${profile.level}`
                   : ""}
@@ -508,14 +586,31 @@ export function ProfileDialog({
             </p>
           )}
 
+          {profile != null && (profile.listen_songs > 0 || profile.events > 0) && (
+            <p className="mt-3 text-[11px] text-zinc-600">
+              累計聽歌 {profile.listen_songs} 首 · 動態 {profile.events} 條
+              {profile.create_time > 0
+                ? ` · ${new Date(profile.create_time).getFullYear()} 年加入`
+                : ""}
+            </p>
+          )}
+
           {error && <p className="mt-4 text-xs text-amber-400">{error}</p>}
 
-          <div className="mt-4 grid grid-cols-3 divide-x divide-white/5 rounded-lg bg-white/5 py-3 text-center">
+          <div className="mt-5 grid grid-cols-4 divide-x divide-white/5 rounded-lg bg-white/5 py-3 text-center">
             <div>
               <p className="text-base font-semibold text-zinc-100">
                 {profile?.playlist_count ?? "—"}
               </p>
               <p className="text-[11px] text-zinc-500">歌單</p>
+            </div>
+            <div>
+              <p className="text-base font-semibold text-zinc-100">
+                {isSelf ? collected.length : profile?.events ?? "—"}
+              </p>
+              <p className="text-[11px] text-zinc-500">
+                {isSelf ? "收藏" : "動態"}
+              </p>
             </div>
             <div>
               <p className="text-base font-semibold text-zinc-100">
@@ -530,6 +625,156 @@ export function ProfileDialog({
               <p className="text-[11px] text-zinc-500">粉絲</p>
             </div>
           </div>
+
+          <div className="mt-4 flex gap-4 border-b border-white/5">
+            <button
+              onClick={() => setTab("created")}
+              className={`pb-2 text-xs transition-colors ${
+                tab === "created"
+                  ? "border-b-2 border-brand text-white"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              {isSelf ? "我的歌單" : "TA 的歌單"} {created.length}
+            </button>
+            {isSelf && (
+              <button
+                onClick={() => setTab("collected")}
+                className={`pb-2 text-xs transition-colors ${
+                  tab === "collected"
+                    ? "border-b-2 border-brand text-white"
+                    : "text-zinc-500 hover:text-zinc-300"
+                }`}
+              >
+                收藏的歌單 {collected.length}
+              </button>
+            )}
+            <button
+              onClick={() => setTab("rank")}
+              className={`pb-2 text-xs transition-colors ${
+                tab === "rank"
+                  ? "border-b-2 border-brand text-white"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              聽歌排行
+            </button>
+          </div>
+
+          {tab === "rank" ? (
+            <div className="mt-2">
+              <div className="mb-2 flex gap-2">
+                <button
+                  onClick={() => setRankPeriod("all")}
+                  className={`rounded px-2 py-1 text-[11px] ${
+                    rankPeriod === "all"
+                      ? "bg-brand text-white"
+                      : "bg-white/5 text-zinc-400 hover:bg-white/10"
+                  }`}
+                >
+                  所有時間
+                </button>
+                <button
+                  onClick={() => setRankPeriod("week")}
+                  className={`rounded px-2 py-1 text-[11px] ${
+                    rankPeriod === "week"
+                      ? "bg-brand text-white"
+                      : "bg-white/5 text-zinc-400 hover:bg-white/10"
+                  }`}
+                >
+                  最近一週
+                </button>
+              </div>
+              <div className="max-h-60 space-y-0.5 overflow-y-auto">
+                {ranked.map((item, index) => (
+                  <button
+                    key={`${item.song.id}-${index}`}
+                    onClick={() => {
+                      onPlayRank?.(rankTracks, index);
+                      onCancel();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/5"
+                  >
+                    <span className="w-5 shrink-0 text-center text-[11px] tabular-nums text-zinc-600">
+                      {index + 1}
+                    </span>
+                    <div className="h-9 w-9 shrink-0 overflow-hidden rounded bg-zinc-800">
+                      {item.song.cover ? (
+                        <img
+                          src={item.song.cover}
+                          alt=""
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                          <Music2 className="h-4 w-4" />
+                        </div>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <p className="truncate text-xs text-zinc-200">
+                          {item.song.name}
+                        </p>
+                        {item.song.vip && <VipBadge />}
+                      </div>
+                      <p className="truncate text-[10px] text-zinc-600">
+                        {item.song.artists}
+                      </p>
+                    </div>
+                    <span className="shrink-0 text-[10px] text-zinc-600">
+                      {item.play_count} 次
+                    </span>
+                  </button>
+                ))}
+                {ranked.length === 0 && (
+                  <p className="py-6 text-center text-[11px] text-zinc-600">
+                    暫無聽歌排行資料
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="mt-2 max-h-52 space-y-0.5 overflow-y-auto">
+              {(tab === "created" ? created : collected).map((playlist) => (
+                <button
+                  key={playlist.id}
+                  onClick={() => {
+                    onOpenPlaylist?.(playlist);
+                    onCancel();
+                  }}
+                  className="flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/5"
+                >
+                  <div className="h-9 w-9 shrink-0 overflow-hidden rounded bg-zinc-800">
+                    {playlist.cover ? (
+                      <img
+                        src={playlist.cover}
+                        alt=""
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                        <Music2 className="h-4 w-4" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs text-zinc-200">
+                      {playlist.name}
+                    </p>
+                    <p className="text-[10px] text-zinc-600">
+                      {playlist.track_count} 首
+                    </p>
+                  </div>
+                </button>
+              ))}
+              {(tab === "created" ? created : collected).length === 0 && (
+                <p className="py-6 text-center text-[11px] text-zinc-600">
+                  {tab === "created" ? "尚未建立歌單" : "尚未收藏歌單"}
+                </p>
+              )}
+            </div>
+          )}
 
           {!profile && !error && (
             <p className="mt-3 flex items-center justify-center gap-2 text-xs text-zinc-500">
